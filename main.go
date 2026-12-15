@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-// parsePort accepts an optional digits-only TCP port, defaulting to 8989.
+// parsePort selects the default port or validates one digits-only argument.
+// Its errors contain the exact CLI messages required by the startup tasks.
 func parsePort(p []string) (int, error) {
 	if len(p) == 0 {
 		return 8989, nil
@@ -22,6 +23,7 @@ func parsePort(p []string) (int, error) {
 	if p[0] == "" {
 		return 0, errors.New("Invalid port. Please use a port number between 1 and 65535.\n[USAGE]: ./TCPChat $port")
 	}
+	// Parse manually using the allowed packages; leading zeros remain valid.
 	port := 0
 	for _, d := range p[0] {
 		if d < '0' || d > '9' {
@@ -30,7 +32,7 @@ func parsePort(p []string) (int, error) {
 		port = port * 10
 		dig := int(d - '0')
 		port += dig
-		// Reject large prefixes before another multiplication can overflow int.
+		// Check each digit so even a very long argument cannot overflow int.
 		if port > 65535 {
 			return 0, errors.New("Invalid port. Please use a port number between 1 and 65535.\n[USAGE]: ./TCPChat $port")
 		}
@@ -42,12 +44,13 @@ func parsePort(p []string) (int, error) {
 }
 
 func main() {
+	// Exclude the executable name and reject invalid arguments before listening.
 	port, err := parsePort(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	// An empty host allows connections beyond loopback when networking permits.
+	// An empty host binds to available interfaces, allowing LAN connections.
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -69,6 +72,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			return
 		}
+		// Name entry may block; a separate goroutine keeps Accept available.
 		go srv.HandleConnection(conn)
 	}
 }

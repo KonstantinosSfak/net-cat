@@ -9,22 +9,24 @@ import (
 	"sync"
 )
 
-// Server coordinates admission across all accepted connections.
-// Share one instance so clients entering names count toward the global limit.
+// Server manages connection capacity and name entry before session handoff.
+// Construct it with NewServer to supply the session starter and room.
 type Server struct {
+	// mu protects the count, which includes clients still entering their names.
 	activeConnections int
 	mu                sync.Mutex
 	sessionStart      session.Starter
 	room              session.Room
 }
 
-// HandleConnection reserves capacity, validates a name, and starts a session.
-// Admission owns closure and release until the starter accepts the handoff.
+// HandleConnection reserves a slot, sends the welcome, and validates a name.
+// Admission owns closure and release until the session starter succeeds.
 func (s *Server) HandleConnection(conn net.Conn) {
-	// Reserve before name entry, and release the lock before any network I/O.
+	// Check and reserve under one lock so simultaneous arrivals cannot exceed ten.
 	s.mu.Lock()
 
 	if s.activeConnections >= 10 {
+		// Release the lock before network I/O, which can wait on the client.
 		s.mu.Unlock()
 		defer conn.Close()
 		_, err := fmt.Fprint(conn, "Chat is full\n")
@@ -36,7 +38,7 @@ func (s *Server) HandleConnection(conn net.Conn) {
 	s.activeConnections++
 	s.mu.Unlock()
 
-	// Admission and session cleanup may both call release; return the slot once.
+	// Admission and session cleanup may both call release; decrement only once.
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -45,6 +47,7 @@ func (s *Server) HandleConnection(conn net.Conn) {
 			s.mu.Unlock()
 		})
 	}
+	// Every early return closes the socket and restores capacity before handoff.
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -53,6 +56,7 @@ func (s *Server) HandleConnection(conn net.Conn) {
 		}
 	}()
 
+	// Preserve the welcome fixture, including the trailing space in the prompt.
 	_, err := fmt.Fprintln(conn, "Welcome to TCP-Chat!")
 	if err != nil {
 		return
@@ -79,10 +83,12 @@ func (s *Server) HandleConnection(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	// Pass this same reader to the session to preserve bytes sent with the name.
+	// Keep this reader for handoff: it may already hold the first chat message
+	// when the client sends its name and message in the same TCP write.
 	reader := bufio.NewReader(conn)
 	var name string
 	tooLong := false
+	// Invalid names retry on the same connection and keep their reserved slot.
 	for {
 		name, tooLong, err = readName(reader)
 		if err != nil {
@@ -119,6 +125,8 @@ func (s *Server) HandleConnection(conn net.Conn) {
 		}
 		break
 	}
+	// Duplicate display names are allowed; the room assigns distinct client IDs.
+	// A nil error transfers socket and capacity cleanup to the session.
 	err = s.sessionStart(conn, name, reader, release, s.room)
 	if err != nil {
 		return
@@ -126,16 +134,16 @@ func (s *Server) HandleConnection(conn net.Conn) {
 	handedOff = true
 }
 
-// NewServer connects admission to a session starter and a shared room.
-// Production supplies session.Start; independent tests can inject a fake starter.
+// NewServer supplies the handoff dependencies; tests can inject a fake starter.
 func NewServer(starter session.Starter, room session.Room) *Server {
 	srv := Server{sessionStart: starter, room: room}
 	return &srv
 }
 
-// readName consumes one LF-terminated name with bounded retained storage.
-// It returns the trimmed name and an oversize flag; reject the prefix when true.
-// An unfinished name at EOF is discarded.
+// readName consumes one newline-terminated name and reports whether its
+// trimmed length exceeds 64 bytes. It stores at most 64 bytes while draining
+// the rest of the line, leaving subsequent messages in the buffered reader.
+// EOF before a newline is an admission failure, even after partial input.
 func readName(r *bufio.Reader) (string, bool, error) {
 	var name []byte
 	tooLong := false
@@ -151,25 +159,27 @@ func readName(r *bufio.Reader) (string, bool, error) {
 		if ch == '\n' {
 			break
 		}
+		// Leading whitespace does not count toward the trimmed name limit.
 		isSpace := isNameSpace(ch)
-		// Leading whitespace does not count toward the trimmed name's byte limit.
 		if len(name) == 0 && isSpace {
 			continue
 		}
 
-		// Stop counting after crossing the limit, but keep draining to the newline.
+		// ReadRune reports input bytes, so multibyte characters count by byte size.
+		// Stop increasing the count after the limit to keep oversized input bounded.
 		if byteCount <= 64 {
 			byteCount += size
 		}
 
-		// Trailing whitespace is trimmed; only more non-space content proves oversize.
+		// Excess trailing whitespace is trimmed; a later non-space makes it
+		// internal whitespace and proves the trimmed name is too long.
 		if byteCount > 64 && !isSpace {
 			tooLong = true
 		}
 
 		if byteCount <= 64 {
-			// ReadRune replaces an invalid UTF-8 byte with U+FFFD of width one.
-			// Reread that byte so accepted names preserve the original input.
+			// Preserve an invalid UTF-8 byte instead of storing the three-byte
+			// replacement rune returned by ReadRune.
 			if ch == '\uFFFD' && size == 1 {
 				err = r.UnreadRune()
 				if err != nil {
@@ -191,7 +201,7 @@ func readName(r *bufio.Reader) (string, bool, error) {
 	return strings.TrimSpace(string(name)), tooLong, nil
 }
 
-// isNameSpace follows the same whitespace rules as the final name trimming.
+// isNameSpace uses the same whitespace rules as the final strings.TrimSpace.
 func isNameSpace(ch rune) bool {
 	trimmed := strings.TrimSpace(string(ch))
 	if trimmed == "" {
