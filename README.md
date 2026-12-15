@@ -77,7 +77,7 @@ go test -race ./...
 
 The tests cover the port argument, name entry, the client limit, message order, history, slow clients and cleanup after a disconnect.
 
-The chat was also tested with real `nc` clients on one computer, including over a virtual network. It has not yet been tested between different computers. The details are in [docs/audit_test.md](docs/audit_test.md).
+The chat was also tested with real `nc` clients, first on one computer and later between different computers. The results of the first checks, from 1 October 2026, are in [docs/audit_test.md](docs/audit_test.md).
 
 ## Team
 
